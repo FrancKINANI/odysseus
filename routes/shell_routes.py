@@ -836,6 +836,25 @@ async def _terminate_pty_session_quietly(proc) -> None:
         )
 
 
+def _validate_shell_command(cmd: str) -> str | None:
+    """Return an error string when command contains disallowed shell control syntax."""
+    # Keep interactive shell support, but block common command-injection/control operators.
+    # This endpoint is intentionally powerful; the goal is to prevent uncontrolled shell
+    # composition from raw request data.
+    disallowed_patterns = [
+        r"(^|[^\\]);",          # command chaining with ;
+        r"&&",                  # conditional chaining
+        r"\|\|",                # conditional chaining
+        r"`",                   # command substitution
+        r"\$\(",                # command substitution
+        r"(^|[^\\])[<>]",       # redirection operators
+    ]
+    for pattern in disallowed_patterns:
+        if re.search(pattern, cmd):
+            return "Command contains disallowed shell control operators"
+    return None
+
+
 async def _generate_pty(cmd: str, timeout: int, request: Request):
     """Run command in a pseudo-TTY so tqdm/progress bars work natively."""
     if not PTY_SUPPORTED:
@@ -1202,6 +1221,9 @@ def setup_shell_routes() -> APIRouter:
         if fixed_cmd != cmd:
             logger.info("Rewrote legacy remote tmux exec command with Homebrew PATH")
             cmd = fixed_cmd
+        validation_error = _validate_shell_command(cmd)
+        if validation_error:
+            return {"stdout": "", "stderr": validation_error, "exit_code": 1}
         logger.info("User shell exec requested: length=%d", len(cmd))
         result = await _exec_shell(
             cmd, timeout=req.timeout if req.timeout is not None else EXEC_TIMEOUT
@@ -1220,6 +1242,19 @@ def setup_shell_routes() -> APIRouter:
                 yield f"data: {json.dumps({'exit_code': 1})}\n\n"
 
             return StreamingResponse(empty(), media_type="text/event-stream")
+
+        fixed_cmd = _normalize_legacy_remote_tmux_exec(cmd)
+        if fixed_cmd != cmd:
+            logger.info("Rewrote legacy remote tmux exec command with Homebrew PATH")
+            cmd = fixed_cmd
+        validation_error = _validate_shell_command(cmd)
+        if validation_error:
+
+            async def invalid():
+                yield f"data: {json.dumps({'stream': 'stderr', 'data': validation_error})}\n\n"
+                yield f"data: {json.dumps({'exit_code': 1})}\n\n"
+
+            return StreamingResponse(invalid(), media_type="text/event-stream")
 
         timeout = req.timeout if req.timeout is not None else STREAM_TIMEOUT
         use_pty = req.use_pty
